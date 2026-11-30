@@ -18,7 +18,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
-import java.math.RoundingMode;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -67,7 +66,7 @@ public class ShortExecutionService {
 
     static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     static final String CONFIRM = "REAL-MONEY";
-    static final List<String> BOOKS = List.of("fade", "foex");
+    static final List<String> BOOKS = List.of("fade", "foex", "rebal");
     static final LocalTime FIRST = LocalTime.of(9, 16), LAST = LocalTime.of(15, 20);
     static final Duration ENTRY_WAIT = Duration.ofMinutes(3);
 
@@ -104,20 +103,31 @@ public class ShortExecutionService {
     }
 
     Book book(String name) {
-        boolean fade = "fade".equals(name);
+        boolean fade = "fade".equals(name), rebal = "rebal".equals(name);
         String p = "short-exec." + name + ".";
         String m = env.getProperty(p + "mode", "DRY_RUN").trim().toUpperCase();
         String start = env.getProperty(p + "start-date", "").trim();
-        return new Book(name, fade ? "FADE" : "F&O EXCLUSION",
+        return new Book(name, fade ? "FADE" : rebal ? "INDEX REBALANCE" : "F&O EXCLUSION",
                 m.equals("LIVE") || m.equals("OFF") ? m : "DRY_RUN",
-                env.getProperty(p + "positions", Integer.class, 2),
-                env.getProperty(p + "notional", Double.class, fade ? 40_000d : 50_000d),
+                env.getProperty(p + "positions", Integer.class, rebal ? 4 : 2),
+                env.getProperty(p + "notional", Double.class, fade ? 40_000d : rebal ? 25_000d : 50_000d),
                 env.getProperty(p + "stop-pct", Double.class, 5d),
                 LocalTime.parse(env.getProperty(p + "entry-until", fade ? "10:00" : "09:40")),
                 LocalTime.parse(env.getProperty(p + "force-cover", fade ? "15:05" : "15:10")),
                 env.getProperty(p + "max-book-loss", Double.class, 5_000d),
-                env.getProperty(p + "max-loss-streak", Integer.class, fade ? 0 : 4),
+                env.getProperty(p + "max-loss-streak", Integer.class, fade || rebal ? 0 : 4),
                 start.isEmpty() ? null : LocalDate.parse(start));
+    }
+
+    /** Index-rebalance groups this executor copies: MAIN and O2 passed their studies; O1 was never tested. */
+    List<String> rebalGroups() {
+        List<String> out = new ArrayList<>();
+        for (String g : env.getProperty("short-exec.rebal.groups", "MAIN,O2").split(",")) {
+            if (!g.isBlank()) {
+                out.add(g.trim().toUpperCase());
+            }
+        }
+        return out;
     }
 
     private double bufferPct() {
@@ -141,6 +151,12 @@ public class ShortExecutionService {
                 + "stt double, exchange_txn double, sebi_fee double, stamp_duty double, gst double, charges double, "
                 + "net_pnl double, message varchar(255), created_at datetime not null, updated_at datetime, "
                 + "unique key uq_short_exec (mode, book, paper_id), index idx_short_exec_day (mode, book, trade_date))");
+        // 2026-11-30: the index-rebalance book also buys (its adds); existing rows are shorts.
+        try {
+            jdbc.execute("alter table short_exec_position add column side varchar(4) not null default 'SELL'");
+        } catch (Exception ex) {
+            log.debug("SHORT EXEC | side column already there: {}", ex.getMessage());
+        }
     }
 
     // ------------------------------------------------------------------ schedule
@@ -192,7 +208,7 @@ public class ShortExecutionService {
     /** One minute for one book. Returns what it did (also the manual endpoint's answer). */
     public synchronized String run(String name, LocalDateTime now) throws Exception {
         if (!BOOKS.contains(name)) {
-            return "unknown book " + name + " (fade or foex)";
+            return "unknown book " + name + " (fade, foex or rebal)";
         }
         Book b = book(name);
         if ("OFF".equals(b.mode())) {
@@ -282,15 +298,28 @@ public class ShortExecutionService {
         jdbc.update("update short_exec_position set qty = ?, ltp_at_entry = ?, entry_limit = ?, entry_price = ?, entry_at = ?, "
                         + "stop_price = ? where id = ?", e.qty(), e.ltp(), e.limit(), e.ltp(), Timestamp.valueOf(now),
                 e.stop(), id);
-        return String.format("  SHORT %-12s %5d @ %9.2f  limit %9.2f  stop %s  Rs %,.0f%n", e.paper().symbol(), e.qty(),
-                e.ltp(), e.limit(), e.stop() == null ? "none" : String.format("%.2f", e.stop()), e.value());
+        return String.format("  %-5s %-12s %5d @ %9.2f  limit %9.2f  stop %s  Rs %,.0f%n", openWord(e.paper().side()),
+                e.paper().symbol(), e.qty(), e.ltp(), e.limit(), e.stop() == null ? "none" : String.format("%.2f", e.stop()),
+                e.value());
+    }
+
+    /** Report words: SHORT / COVER for a short, BUY / SELL for a long. */
+    static String openWord(String side) {
+        return "BUY".equals(side) ? "BUY" : "SHORT";
+    }
+
+    static String closeWord(String side) {
+        return "BUY".equals(side) ? "SELL" : "COVER";
     }
 
     private String coverDry(Cover c, LocalDateTime now) {
         if (c.ltp() <= 0) {
-            return String.format("  COVER %-12s %s: no last price, retried next minute%n", c.position().symbol(), c.reason());
+            return String.format("  %-5s %-12s %s: no last price, retried next minute%n", closeWord(c.position().side()),
+                    c.position().symbol(), c.reason());
         }
-        double px = "STOP".equals(c.reason()) && c.position().stop() != null ? Math.max(c.ltp(), c.position().stop()) : c.ltp();
+        // a stop fills at the stop or worse: above it for a short, below it for a long
+        double px = !"STOP".equals(c.reason()) || c.position().stop() == null ? c.ltp()
+                : c.position().buy() ? Math.min(c.ltp(), c.position().stop()) : Math.max(c.ltp(), c.position().stop());
         return close(c.position().id(), c.position().qty(), px, c.reason(), now);
     }
 
@@ -300,14 +329,16 @@ public class ShortExecutionService {
         long id = insert(b, now.toLocalDate(), e.paper(), key, "ENTERING", null, now);
         jdbc.update("update short_exec_position set qty = ?, ltp_at_entry = ?, entry_limit = ? where id = ?", e.qty(),
                 e.ltp(), e.limit(), id);
+        String side = e.paper().buy() ? "BUY" : "SELL";
         try {
-            String orderId = broker.place(token, key, "SELL", e.qty(), "LIMIT", e.limit(), 0);
+            String orderId = broker.place(token, key, side, e.qty(), "LIMIT", e.limit(), 0);
             jdbc.update("update short_exec_position set entry_order_id = ?, updated_at = ? where id = ?", orderId,
                     Timestamp.valueOf(now), id);
-            return String.format("  SHORT %-12s %5d limit %9.2f sent, order %s%n", e.paper().symbol(), e.qty(), e.limit(), orderId);
+            return String.format("  %-5s %-12s %5d limit %9.2f sent, order %s%n", openWord(side), e.paper().symbol(), e.qty(),
+                    e.limit(), orderId);
         } catch (Exception ex) {
             status(id, "REJECTED", ex.getMessage(), now);
-            return String.format("  SHORT %-12s NOT SENT: %s%n", e.paper().symbol(), ex.getMessage());
+            return String.format("  %-5s %-12s NOT SENT: %s%n", openWord(side), e.paper().symbol(), ex.getMessage());
         }
     }
 
@@ -325,17 +356,20 @@ public class ShortExecutionService {
                 return close(c.position().id(), c.position().qty(), st.average(), "STOP (broker)", now);
             }
         }
+        String side = (String) r.get("side");
         try {
-            String orderId = broker.place(token, (String) r.get("instrument_key"), "BUY", c.position().qty(), "MARKET", 0, 0);
+            String orderId = broker.place(token, (String) r.get("instrument_key"), ShortExecPlanner.exitSide(side),
+                    c.position().qty(), "MARKET", 0, 0);
             jdbc.update("update short_exec_position set status = 'EXITING', exit_reason = ?, exit_order_id = ?, exit_filled = 0, "
                     + "exit_value = 0, updated_at = ? where id = ?", cut(c.reason(), 60), orderId, Timestamp.valueOf(now),
                     c.position().id());
-            return String.format("  COVER %-12s %5d market (%s) sent, order %s%n", c.position().symbol(), c.position().qty(),
-                    c.reason(), orderId);
+            return String.format("  %-5s %-12s %5d market (%s) sent, order %s%n", closeWord(side), c.position().symbol(),
+                    c.position().qty(), c.reason(), orderId);
         } catch (Exception ex) {
-            notifySlack(b.label() + " executor: COVER FAILED", c.position().symbol() + " " + c.position().qty()
-                    + " shares are still SHORT (" + ex.getMessage() + "). Retried next minute; check Upstox now.");
-            return String.format("  COVER %-12s NOT SENT: %s%n", c.position().symbol(), ex.getMessage());
+            notifySlack(b.label() + " executor: EXIT FAILED", c.position().symbol() + " " + c.position().qty()
+                    + " shares are still " + ("BUY".equals(side) ? "LONG" : "SHORT") + " (" + ex.getMessage()
+                    + "). Retried next minute; check Upstox now.");
+            return String.format("  %-5s %-12s NOT SENT: %s%n", closeWord(side), c.position().symbol(), ex.getMessage());
         }
     }
 
@@ -346,7 +380,8 @@ public class ShortExecutionService {
                 + "and trade_date = ? and status in ('ENTERING', 'OPEN', 'EXITING') order by id", b.name(),
                 Date.valueOf(now.toLocalDate()))) {
             long id = ((Number) r.get("id")).longValue();
-            String sym = (String) r.get("symbol"), status = (String) r.get("status");
+            String sym = (String) r.get("symbol"), status = (String) r.get("status"), side = (String) r.get("side");
+            String exitSide = ShortExecPlanner.exitSide(side);
             if ("ENTERING".equals(status)) {
                 String orderId = (String) r.get("entry_order_id");
                 OrderState st = broker.order(token, orderId);
@@ -365,25 +400,23 @@ public class ShortExecutionService {
                 if (st.filled() <= 0) {
                     status(id, "complete".equals(st.status()) ? "REJECTED" : st.status().toUpperCase(),
                             "entry not filled: " + st.message(), now);
-                    out.append(String.format("  SHORT %-12s not filled (%s)%n", sym, st.status()));
+                    out.append(String.format("  %-5s %-12s not filled (%s)%n", openWord(side), sym, st.status()));
                     continue;
                 }
-                double tick = tick(sym);
-                Double stop = b.stopPct() > 0 && tick > 0
-                        ? ShortExecPlanner.align(st.average() * (1 + b.stopPct() / 100), tick, RoundingMode.CEILING) : null;
+                Double stop = ShortExecPlanner.stopFor(side, st.average(), b.stopPct(), tick(sym));
                 jdbc.update("update short_exec_position set status = 'OPEN', qty = ?, entry_price = ?, entry_at = ?, "
                         + "stop_price = ?, updated_at = ? where id = ?", st.filled(), st.average(), Timestamp.valueOf(now),
                         stop, Timestamp.valueOf(now), id);
-                out.append(String.format("  SHORT %-12s FILLED %d @ %.2f%n", sym, st.filled(), st.average()));
+                out.append(String.format("  %-5s %-12s FILLED %d @ %.2f%n", openWord(side), sym, st.filled(), st.average()));
                 if (stop != null) {
                     try {
-                        String stopId = broker.place(token, (String) r.get("instrument_key"), "BUY", st.filled(), "SL-M", 0, stop);
+                        String stopId = broker.place(token, (String) r.get("instrument_key"), exitSide, st.filled(), "SL-M", 0, stop);
                         jdbc.update("update short_exec_position set stop_order_id = ? where id = ?", stopId, id);
                         out.append(String.format("        stop %.2f placed, order %s%n", stop, stopId));
                     } catch (Exception ex) {
-                        out.append(String.format("        STOP NOT PLACED (%s): covering now%n", ex.getMessage()));
+                        out.append(String.format("        STOP NOT PLACED (%s): closing now%n", ex.getMessage()));
                         out.append(coverLive(b, token, new Cover(new Position(id, sym, ((Number) r.get("paper_id")).longValue(),
-                                st.filled(), stop, "OPEN"), "NO STOP", 0), now));
+                                st.filled(), stop, "OPEN", side), "NO STOP", 0), now));
                     }
                 }
             } else if ("OPEN".equals(status) && r.get("stop_order_id") != null) {
@@ -391,10 +424,10 @@ public class ShortExecutionService {
                 if ("complete".equals(st.status())) {
                     out.append(close(id, ((Number) r.get("qty")).intValue(), st.average(), "STOP (broker)", now));
                 } else if (st.finished()) {
-                    out.append(String.format("  STOP  %-12s order %s %s: covering%n", sym, st.status(), st.message()));
+                    out.append(String.format("  STOP  %-12s order %s %s: closing%n", sym, st.status(), st.message()));
                     jdbc.update("update short_exec_position set stop_order_id = null where id = ?", id);
                     out.append(coverLive(b, token, new Cover(new Position(id, sym, ((Number) r.get("paper_id")).longValue(),
-                            ((Number) r.get("qty")).intValue(), null, "OPEN"), "STOP ORDER " + st.status(), 0), now));
+                            ((Number) r.get("qty")).intValue(), null, "OPEN", side), "STOP ORDER " + st.status(), 0), now));
                 }
             } else if ("EXITING".equals(status)) {
                 OrderState st = broker.order(token, (String) r.get("exit_order_id"));
@@ -409,12 +442,13 @@ public class ShortExecutionService {
                     out.append(close(id, qty, value / filled, (String) r.get("exit_reason"), now));
                 } else {
                     try {
-                        String orderId = broker.place(token, (String) r.get("instrument_key"), "BUY", qty - filled, "MARKET", 0, 0);
+                        String orderId = broker.place(token, (String) r.get("instrument_key"), exitSide, qty - filled, "MARKET", 0, 0);
                         jdbc.update("update short_exec_position set exit_order_id = ? where id = ?", orderId, id);
-                        out.append(String.format("  COVER %-12s %d of %d filled, rest sent again (order %s)%n", sym, filled, qty, orderId));
+                        out.append(String.format("  %-5s %-12s %d of %d filled, rest sent again (order %s)%n", closeWord(side),
+                                sym, filled, qty, orderId));
                     } catch (Exception ex) {
-                        notifySlack(b.label() + " executor: COVER FAILED", sym + " " + (qty - filled)
-                                + " shares are still SHORT (" + ex.getMessage() + "). Check Upstox now.");
+                        notifySlack(b.label() + " executor: EXIT FAILED", sym + " " + (qty - filled) + " shares are still "
+                                + ("BUY".equals(side) ? "LONG" : "SHORT") + " (" + ex.getMessage() + "). Check Upstox now.");
                     }
                 }
             }
@@ -450,27 +484,49 @@ public class ShortExecutionService {
 
     // ------------------------------------------------------------------ book
 
+    /** The paper table each book copies. */
+    static String paperTable(String book) {
+        return "fade".equals(book) ? "fade_paper_trade" : "rebal".equals(book) ? "index_rebal_trade" : "fo_excl_trade";
+    }
+
     private List<Paper> paper(String book, LocalDate day) {
-        String sql = "fade".equals(book)
-                ? "select id, symbol, status, exit_reason from fade_paper_trade where trade_date = ? order by id"
-                : "select id, symbol, status, reason exit_reason from fo_excl_trade where event_date = ? "
-                + "and status in ('OPEN', 'CLOSED') order by id";
+        List<Map<String, Object>> rows;
+        if ("fade".equals(book)) {
+            rows = jdbc.queryForList("select id, symbol, status, exit_reason, 'SELL' side from fade_paper_trade "
+                    + "where trade_date = ? order by id", Date.valueOf(day));
+        } else if ("rebal".equals(book)) {
+            List<String> groups = rebalGroups();
+            if (groups.isEmpty()) {
+                return List.of();
+            }
+            List<Object> args = new ArrayList<>(List.of(Date.valueOf(day)));
+            args.addAll(groups);
+            // adds are bought, drops shorted (MIX rows are SKIPPED by the paper book)
+            rows = jdbc.queryForList("select id, symbol, status, reason exit_reason, "
+                    + "case side when 'ADD' then 'BUY' else 'SELL' end side from index_rebal_trade where change_date = ? "
+                    + "and status in ('OPEN', 'CLOSED') and side in ('ADD', 'DROP') and grp in ("
+                    + String.join(", ", groups.stream().map(g -> "?").toList()) + ") order by id", args.toArray());
+        } else {
+            rows = jdbc.queryForList("select id, symbol, status, reason exit_reason, 'SELL' side from fo_excl_trade "
+                    + "where event_date = ? and status in ('OPEN', 'CLOSED') order by id", Date.valueOf(day));
+        }
         List<Paper> out = new ArrayList<>();
-        for (Map<String, Object> r : jdbc.queryForList(sql, Date.valueOf(day))) {
+        for (Map<String, Object> r : rows) {
             out.add(new Paper(((Number) r.get("id")).longValue(), (String) r.get("symbol"), (String) r.get("status"),
-                    (String) r.get("exit_reason")));
+                    (String) r.get("exit_reason"), (String) r.get("side")));
         }
         return out;
     }
 
     private List<Position> positions(Book b, LocalDate day) {
         List<Position> out = new ArrayList<>();
-        for (Map<String, Object> r : jdbc.queryForList("select id, symbol, paper_id, qty, stop_price, status from short_exec_position "
-                + "where mode = ? and book = ? and trade_date = ? and status in ('ENTERING', 'OPEN', 'EXITING') order by id",
-                b.mode(), b.name(), Date.valueOf(day))) {
+        for (Map<String, Object> r : jdbc.queryForList("select id, symbol, paper_id, qty, stop_price, status, side "
+                + "from short_exec_position where mode = ? and book = ? and trade_date = ? "
+                + "and status in ('ENTERING', 'OPEN', 'EXITING') order by id", b.mode(), b.name(), Date.valueOf(day))) {
             out.add(new Position(((Number) r.get("id")).longValue(), (String) r.get("symbol"),
                     ((Number) r.get("paper_id")).longValue(), r.get("qty") == null ? 0 : ((Number) r.get("qty")).intValue(),
-                    r.get("stop_price") == null ? null : ((Number) r.get("stop_price")).doubleValue(), (String) r.get("status")));
+                    r.get("stop_price") == null ? null : ((Number) r.get("stop_price")).doubleValue(), (String) r.get("status"),
+                    (String) r.get("side")));
         }
         return out;
     }
@@ -482,9 +538,10 @@ public class ShortExecutionService {
     }
 
     private long insert(Book b, LocalDate day, Paper p, String key, String status, String message, LocalDateTime now) {
-        jdbc.update("insert into short_exec_position (mode, book, trade_date, symbol, instrument_key, paper_id, status, message, "
-                        + "created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", b.mode(), b.name(), Date.valueOf(day),
-                p.symbol(), key, p.id(), status, cut(message, 255), Timestamp.valueOf(now), Timestamp.valueOf(now));
+        jdbc.update("insert into short_exec_position (mode, book, trade_date, symbol, instrument_key, paper_id, side, status, "
+                        + "message, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", b.mode(), b.name(),
+                Date.valueOf(day), p.symbol(), key, p.id(), p.buy() ? "BUY" : "SELL", status, cut(message, 255),
+                Timestamp.valueOf(now), Timestamp.valueOf(now));
         return jdbc.queryForObject("select id from short_exec_position where mode = ? and book = ? and paper_id = ?", Long.class,
                 b.mode(), b.name(), p.id());
     }
@@ -495,18 +552,20 @@ public class ShortExecutionService {
     }
 
     private String close(long id, int qty, double exit, String reason, LocalDateTime now) {
-        Map<String, Object> r = jdbc.queryForMap("select symbol, entry_price from short_exec_position where id = ?", id);
+        Map<String, Object> r = jdbc.queryForMap("select symbol, entry_price, side from short_exec_position where id = ?", id);
         int q = qty;
         double entry = ((Number) r.get("entry_price")).doubleValue();
-        ShortExecPlanner.Charges c = ShortExecPlanner.shortCharges(q, entry, exit);
-        double[] res = ShortExecPlanner.shortNet(q, entry, exit);
+        String side = (String) r.get("side");
+        ShortExecPlanner.Charges c = "BUY".equals(side) ? ShortExecPlanner.charges(q, entry, exit)
+                : ShortExecPlanner.charges(q, exit, entry);
+        double[] res = ShortExecPlanner.net(side, q, entry, exit);
         jdbc.update("update short_exec_position set status = 'CLOSED', exit_price = ?, exit_at = ?, exit_reason = ?, gross_pnl = ?, "
                         + "brokerage = ?, stt = ?, exchange_txn = ?, sebi_fee = ?, stamp_duty = ?, gst = ?, charges = ?, net_pnl = ?, "
                         + "updated_at = ? where id = ?", ShortExecPlanner.round(exit), Timestamp.valueOf(now), cut(reason, 60),
                 res[0], c.brokerage(), c.stt(), c.exchangeTxn(), c.sebiFee(), c.stampDuty(), c.gst(), res[1], res[2],
                 Timestamp.valueOf(now), id);
-        return String.format("  COVER %-12s %5d @ %9.2f  (%s)  gross Rs %,.0f - charges Rs %,.0f = net Rs %,.0f%n",
-                r.get("symbol"), qty, exit, reason, res[0], res[1], res[2]);
+        return String.format("  %-5s %-12s %5d @ %9.2f  (%s)  gross Rs %,.0f - charges Rs %,.0f = net Rs %,.0f%n",
+                closeWord(side), r.get("symbol"), qty, exit, reason, res[0], res[1], res[2]);
     }
 
     private double tick(String symbol) {
@@ -521,17 +580,16 @@ public class ShortExecutionService {
     String dayText(Book b, LocalDate day) {
         StringBuilder sb = new StringBuilder();
         double mine = 0, paperNet = 0, gross = 0, charges = 0;
-        String paperTable = "fade".equals(b.name()) ? "fade_paper_trade" : "fo_excl_trade";
         for (Map<String, Object> r : jdbc.queryForList("select s.*, p.net_pnl paper_net, p.exit_price paper_exit from "
-                + "short_exec_position s left join " + paperTable + " p on p.id = s.paper_id where s.mode = ? and s.book = ? "
+                + "short_exec_position s left join " + paperTable(b.name()) + " p on p.id = s.paper_id where s.mode = ? and s.book = ? "
                 + "and s.trade_date = ? order by s.id", b.mode(), b.name(), Date.valueOf(day))) {
             if ("CLOSED".equals(r.get("status"))) {
                 mine += num(r.get("net_pnl")).doubleValue();
                 gross += num(r.get("gross_pnl")).doubleValue();
                 charges += num(r.get("charges")).doubleValue();
                 paperNet += num(r.get("paper_net")).doubleValue();
-                sb.append(String.format("  %-12s %5s  %9.2f -> %9.2f  %-14s gross Rs %,7.0f  charges Rs %,4.0f  net Rs %,7.0f   paper net Rs %,7.0f%n",
-                        r.get("symbol"), r.get("qty"), num(r.get("entry_price")).doubleValue(),
+                sb.append(String.format("  %-5s %-12s %5s  %9.2f -> %9.2f  %-14s gross Rs %,7.0f  charges Rs %,4.0f  net Rs %,7.0f   paper net Rs %,7.0f%n",
+                        openWord((String) r.get("side")), r.get("symbol"), r.get("qty"), num(r.get("entry_price")).doubleValue(),
                         num(r.get("exit_price")).doubleValue(), r.get("exit_reason"), num(r.get("gross_pnl")).doubleValue(),
                         num(r.get("charges")).doubleValue(), num(r.get("net_pnl")).doubleValue(), num(r.get("paper_net")).doubleValue()));
             } else {
@@ -540,14 +598,14 @@ public class ShortExecutionService {
             }
         }
         sb.append(String.format("Executor gross Rs %,.0f - all charges Rs %,.0f = net Rs %,.0f (paper net Rs %,.0f on the same "
-                + "shorts)", gross, charges, mine, paperNet));
+                + "trades)", gross, charges, mine, paperNet));
         return sb.toString();
     }
 
     public String report() {
         LocalDate today = LocalDate.now(IST);
-        StringBuilder sb = new StringBuilder("INTRADAY SHORT EXECUTOR (separate component; copies the FADE and F&O exclusion "
-                + "paper books)\n").append(liveBlock() == null ? "live switch SET\n" : "live switch not set (LIVE books are blocked)\n");
+        StringBuilder sb = new StringBuilder("INTRADAY EXECUTOR (separate component; copies the FADE, F&O exclusion and index "
+                + "rebalance MAIN/O2 paper books)\n").append(liveBlock() == null ? "live switch SET\n" : "live switch not set (LIVE books are blocked)\n");
         for (String name : BOOKS) {
             Book b = book(name);
             sb.append("\n").append(b.text()).append("\n");

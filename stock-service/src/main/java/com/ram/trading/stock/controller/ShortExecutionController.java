@@ -31,7 +31,7 @@ public class ShortExecutionController {
         return Mono.fromCallable(exec::summary).subscribeOn(Schedulers.boundedElastic());
     }
 
-    /** One run of one book (fade or foex) now, in its configured mode, with all its guards. */
+    /** One run of one book (fade, foex or rebal) now, in its configured mode, with all its guards. */
     @PostMapping(value = "/short-exec/run", produces = MediaType.TEXT_PLAIN_VALUE)
     public Mono<String> run(@RequestParam String book) {
         return Mono.fromCallable(() -> exec.run(book, LocalDateTime.now(ZoneId.of("Asia/Kolkata"))))

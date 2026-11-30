@@ -121,6 +121,43 @@ class ShortExecPlannerTest {
     }
 
     @Test
+    void longsBuyBelowABufferedLimitWithTheStopUnderneath() {
+        Paper add = new Paper(1, "AAA", "OPEN", null, "BUY");
+        Plan p = ShortExecPlanner.plan(List.of(add, new Paper(2, "BBB", "OPEN", null, "SELL")), List.of(), Set.of(),
+                Map.of("AAA", 400.0, "BBB", 100.0), TICK, LocalTime.of(9, 21), FADE, null, true);
+        assertEquals(2, p.enters().size());
+        assertEquals(402.0, p.enters().get(0).limit());          // buy limit 0.5% above, rounded down to the tick
+        assertEquals(380.0, p.enters().get(0).stop());           // 5% below a long
+        assertEquals(99.5, p.enters().get(1).limit());
+        assertEquals(105.0, p.enters().get(1).stop());
+        // DRY_RUN stop: a long stops when the price falls to its stop, not when it rises
+        List<Position> mine = List.of(new Position(10, "AAA", 1, 100, 380.0, "OPEN", "BUY"));
+        assertEquals(0, ShortExecPlanner.plan(List.of(add), mine, Set.of(1L), Map.of("AAA", 430.0), TICK,
+                LocalTime.of(11, 0), FADE, null, true).covers().size());
+        Plan stop = ShortExecPlanner.plan(List.of(add), mine, Set.of(1L), Map.of("AAA", 379.0), TICK,
+                LocalTime.of(11, 0), FADE, null, true);
+        assertEquals("STOP", stop.covers().get(0).reason());
+        assertEquals("SELL", ShortExecPlanner.exitSide("BUY"));
+        assertEquals("BUY", ShortExecPlanner.exitSide("SELL"));
+    }
+
+    @Test
+    void longChargesPutSttOnTheSaleAndStampOnThePurchase() {
+        // buy 100 @ 390, sell @ 400: the mirror of the short 400 -> 390, so the same legs and charges
+        ShortExecPlanner.Charges c = ShortExecPlanner.charges(100, 390, 400);
+        assertEquals(10.0, c.stt());
+        assertEquals(1.17, c.stampDuty());
+        assertEquals(61.23, c.total());
+        double[] r = ShortExecPlanner.net("BUY", 100, 390, 400);
+        assertEquals(1000.0, r[0]);
+        assertEquals(938.77, r[2]);
+        double[] loss = ShortExecPlanner.net("BUY", 100, 400, 390);
+        assertEquals(-1000.0, loss[0]);
+        assertTrue(loss[2] < -1000);
+        assertEquals(ShortExecPlanner.shortNet(100, 400, 390)[2], ShortExecPlanner.net("SELL", 100, 400, 390)[2]);
+    }
+
+    @Test
     void orderBodiesAreIntradayAndParsePositions() throws Exception {
         Map<String, Object> stop = UpstoxIntradayBroker.body("NSE_EQ|X", "BUY", 10, "SL-M", 0, 105.5);
         assertEquals("I", stop.get("product"));

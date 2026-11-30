@@ -25,12 +25,43 @@ final class ShortExecPlanner {
     private ShortExecPlanner() {
     }
 
-    /** A paper short of today (status OPEN or CLOSED; exitReason as the paper book wrote it). */
-    record Paper(long id, String symbol, String status, String exitReason) {
+    /**
+     * A paper trade of today (status OPEN or CLOSED; exitReason as the paper book wrote it). side SELL = a short (FADE,
+     * F&amp;O exclusion, index-rebalance drops), BUY = a long (index-rebalance adds).
+     */
+    record Paper(long id, String symbol, String status, String exitReason, String side) {
+        Paper(long id, String symbol, String status, String exitReason) {
+            this(id, symbol, status, exitReason, "SELL");
+        }
+
+        boolean buy() {
+            return "BUY".equals(side);
+        }
     }
 
-    /** One of this executor's shorts today that is not final: status ENTERING, OPEN or EXITING. */
-    record Position(long id, String symbol, long paperId, int qty, Double stop, String status) {
+    /** One of this executor's positions today that is not final: status ENTERING, OPEN or EXITING. */
+    record Position(long id, String symbol, long paperId, int qty, Double stop, String status, String side) {
+        Position(long id, String symbol, long paperId, int qty, Double stop, String status) {
+            this(id, symbol, paperId, qty, stop, status, "SELL");
+        }
+
+        boolean buy() {
+            return "BUY".equals(side);
+        }
+    }
+
+    /** The order side that opens (SELL for a short) and the one that closes. */
+    static String exitSide(String side) {
+        return "BUY".equals(side) ? "SELL" : "BUY";
+    }
+
+    /** The protective stop: stopPct % against the entry (above a short, below a long), on the tick. */
+    static Double stopFor(String side, double entry, double stopPct, double tick) {
+        if (stopPct <= 0 || tick <= 0) {
+            return null;
+        }
+        return "BUY".equals(side) ? align(entry * (1 - stopPct / 100), tick, RoundingMode.FLOOR)
+                : align(entry * (1 + stopPct / 100), tick, RoundingMode.CEILING);
     }
 
     record Rules(int maxPositions, double notional, double stopPct, double bufferPct, LocalTime entryUntil,
@@ -81,7 +112,7 @@ final class ShortExecPlanner {
             } else if (src != null && "CLOSED".equals(src.status())) {
                 covers.add(new Cover(p, "PAPER " + (src.exitReason() == null ? "CLOSED" : src.exitReason()),
                         px == null ? 0 : px));
-            } else if (dryRun && p.stop() != null && px != null && px >= p.stop()) {
+            } else if (dryRun && p.stop() != null && px != null && (p.buy() ? px <= p.stop() : px >= p.stop())) {
                 covers.add(new Cover(p, "STOP", px));
             }
         }
@@ -113,8 +144,9 @@ final class ShortExecPlanner {
                 skips.add(new Skip(p, String.format("one share Rs %.0f is above the Rs %.0f size", px, r.notional())));
                 continue;
             }
-            double limit = align(px * (1 - r.bufferPct() / 100), t, RoundingMode.CEILING);
-            Double stop = r.stopPct() > 0 ? align(px * (1 + r.stopPct() / 100), t, RoundingMode.CEILING) : null;
+            double limit = p.buy() ? align(px * (1 + r.bufferPct() / 100), t, RoundingMode.FLOOR)
+                    : align(px * (1 - r.bufferPct() / 100), t, RoundingMode.CEILING);
+            Double stop = stopFor(p.side(), px, r.stopPct(), t);
             enters.add(new Enter(p, qty, px, limit, stop));
             busy++;
         }
@@ -145,10 +177,15 @@ final class ShortExecPlanner {
     }
 
     static Charges shortCharges(int qty, double entry, double exit) {
-        if (qty <= 0 || entry <= 0 || exit <= 0) {
+        return charges(qty, exit, entry);
+    }
+
+    /** One intraday round trip of qty shares bought at buyPx and sold at sellPx (either order). */
+    static Charges charges(int qty, double buyPx, double sellPx) {
+        if (qty <= 0 || buyPx <= 0 || sellPx <= 0) {
             return new Charges(0, 0, 0, 0, 0, 0, 0);
         }
-        double sell = qty * entry, buy = qty * exit, turnover = sell + buy;
+        double sell = qty * sellPx, buy = qty * buyPx, turnover = sell + buy;
         double brokerage = Math.min(sell * 0.1 / 100, 20) + Math.min(buy * 0.1 / 100, 20);
         double stt = sell * 0.025 / 100;
         double exchange = turnover * 0.00297 / 100;
@@ -161,8 +198,14 @@ final class ShortExecPlanner {
 
     /** A short's [gross, all charges, net = gross - charges] in rupees. */
     static double[] shortNet(int qty, double entry, double exit) {
-        double gross = qty * (entry - exit);
-        double charges = shortCharges(qty, entry, exit).total();
+        return net("SELL", qty, entry, exit);
+    }
+
+    /** A position's [gross, all charges, net = gross - charges] in rupees; side is the opening side. */
+    static double[] net(String side, int qty, double entry, double exit) {
+        boolean buy = "BUY".equals(side);
+        double gross = buy ? qty * (exit - entry) : qty * (entry - exit);
+        double charges = (buy ? charges(qty, entry, exit) : charges(qty, exit, entry)).total();
         return new double[]{round(gross), charges, round(gross - charges)};
     }
 
